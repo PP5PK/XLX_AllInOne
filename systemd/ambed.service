@@ -1,0 +1,17 @@
+[Unit]
+Description=AMBE Software Transcoder for XLX
+Before=xlxd.service
+
+[Service]
+Type=simple
+# Without USB dongles ambed needs no root access
+User=daemon
+Group=daemon
+NoNewPrivileges=true
+Nice=-10
+ExecStart=/ambed/ambed /ambed/ambed.ini
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

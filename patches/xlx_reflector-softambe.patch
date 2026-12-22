@@ -1,0 +1,822 @@
+diff --git a/ambed/ambed.ini b/ambed/ambed.ini
+index f2a98ea..f0beac5 100644
+--- a/ambed/ambed.ini
++++ b/ambed/ambed.ini
+@@ -26,6 +26,18 @@ DSCP_VALUE=46
+ # Close a stream after this long with no packets, seconds, 1 to 60
+ STREAM_ACTIVITY_TIMEOUT=3
+ 
++[Vocoder]
++# Simultaneous streams on the SoftAMBE software vocoder, 0 to 32, 0 = off.
++# Needs a restart.
++SOFT_STREAMS=0
++
++# D-Star to and from DMR/YSF on the software vocoder: 1 or 0
++# 1 = converts the voice parameters directly, no added delay. The gains and
++#     the AGC below apply, the bandpass filter doesn't
++# 0 = decodes to PCM and encodes again, 60 to 80 ms later
++# M17 and P25 always go through PCM.
++DIRECT_TRANSCODING=1
++
+ [Logging]
+ # Log levels when a stream closes: 1 or 0
+ TUNING_LOG=1
+diff --git a/ambed/cconfig.cpp b/ambed/cconfig.cpp
+index 950344e..d272909 100644
+--- a/ambed/cconfig.cpp
++++ b/ambed/cconfig.cpp
+@@ -68,6 +68,8 @@ static const SConfigKey g_ConfigKeys[] =
+     { "AGC_GATE",               AGC_GATE,           -80.0f, -20.0f, false },
+     { "USE_BANDPASSFILTER",     USE_BANDPASSFILTER,   0.0f,  1.0f, true },
+     { "STREAM_ACTIVITY_TIMEOUT", STREAM_ACTIVITY_TIMEOUT, 1.0f, 60.0f, true },
++    { "SOFT_STREAMS",           SOFT_STREAMS,         0.0f, 32.0f, true },
++    { "DIRECT_TRANSCODING",     DIRECT_TRANSCODING,   0.0f,  1.0f, true },
+     { "TUNING_LOG",             TUNING_LOG,           0.0f,  1.0f, true },
+ };
+ 
+@@ -301,6 +303,8 @@ CTuning CConfig::GetTuning(void) const
+     tuning.fAgcGate = m_Values.at("AGC_GATE");
+     tuning.bUseFilter = (m_Values.at("USE_BANDPASSFILTER") != 0.0f);
+     tuning.iStreamTimeout = (int)m_Values.at("STREAM_ACTIVITY_TIMEOUT");
++    tuning.iSoftStreams = (int)m_Values.at("SOFT_STREAMS");
++    tuning.bDirect = (m_Values.at("DIRECT_TRANSCODING") != 0.0f);
+     tuning.bTuningLog = (m_Values.at("TUNING_LOG") != 0.0f);
+ 
+     return tuning;
+diff --git a/ambed/cconfig.h b/ambed/cconfig.h
+index 1e31dd4..26e0746 100644
+--- a/ambed/cconfig.h
++++ b/ambed/cconfig.h
+@@ -49,6 +49,8 @@ struct CTuning
+     bool    bUseFilter;
+     int     iStreamTimeout;             // in seconds
+     bool    bTuningLog;
++    int     iSoftStreams;               // read at start-up
++    bool    bDirect;
+ };
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////
+diff --git a/ambed/csignalprocessor.cpp b/ambed/csignalprocessor.cpp
+index e54e792..4af76de 100644
+--- a/ambed/csignalprocessor.cpp
++++ b/ambed/csignalprocessor.cpp
+@@ -209,6 +209,12 @@ void CSignalProcessor::ProcessOutput(uint8 uiCodecOut, uint8* voice, int length)
+     }
+ }
+ 
++float CSignalProcessor::GetGain(uint8 uiCodecOut) const
++{
++    float agc = (m_pAgc != NULL) ? m_pAgc->GetGain() : 0.0f;
++    return m_Tuning.fToPcm[m_uiCodecIn] + agc + m_Tuning.fFromPcm[uiCodecOut];
++}
++
+ ////////////////////////////////////////////////////////////////////////////////////////
+ // tuning report
+ 
+diff --git a/ambed/csignalprocessor.h b/ambed/csignalprocessor.h
+index 822f5e1..ba10550 100644
+--- a/ambed/csignalprocessor.h
++++ b/ambed/csignalprocessor.h
+@@ -63,6 +63,9 @@ public:
+     void Process(uint8* voice, int length);                     //decode gain, filter, AGC
+     void ProcessOutput(uint8 uiCodecOut, uint8* voice, int length);   //encode gain
+ 
++    //All gains to this codec for the last frame, in dB
++    float GetGain(uint8 uiCodecOut) const;
++
+     //Tuning report, logged when the stream closes
+     void Report(uint16 uiStreamId, const std::string& callsign) const;
+ 
+diff --git a/ambed/csoftambeinterface.cpp b/ambed/csoftambeinterface.cpp
+new file mode 100644
+index 0000000..e8eb950
+--- /dev/null
++++ b/ambed/csoftambeinterface.cpp
+@@ -0,0 +1,299 @@
++//
++//  csoftambeinterface.cpp
++//  ambed
++//
++// ----------------------------------------------------------------------------
++//    This file is part of ambed.
++//
++//    xlxd is free software: you can redistribute it and/or modify
++//    it under the terms of the GNU General Public License as published by
++//    the Free Software Foundation, either version 3 of the License, or
++//    (at your option) any later version.
++//
++//    xlxd is distributed in the hope that it will be useful,
++//    but WITHOUT ANY WARRANTY; without even the implied warranty of
++//    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++//    GNU General Public License for more details.
++//
++//    You should have received a copy of the GNU General Public License
++//    along with Foobar.  If not, see <http://www.gnu.org/licenses/>.
++// ----------------------------------------------------------------------------
++
++#include "main.h"
++#include <string.h>
++#include "cambepacket.h"
++#include "cvoicepacket.h"
++#include "csoftambeinterface.h"
++
++////////////////////////////////////////////////////////////////////////////////////////
++// constructor
++
++CSoftAmbeInterface::CSoftAmbeInterface(int iNbStreams)
++{
++    m_iNbStreams = iNbStreams;
++}
++
++////////////////////////////////////////////////////////////////////////////////////////
++// destructor
++
++CSoftAmbeInterface::~CSoftAmbeInterface()
++{
++    // stop thread first, it uses the vocoders
++    m_bStopThread = true;
++    if ( m_pThread != NULL )
++    {
++        m_pThread->join();
++        delete m_pThread;
++        m_pThread = NULL;
++    }
++
++    for ( size_t i = 0; i < m_SoftChannels.size(); i++ )
++    {
++        delete m_SoftChannels[i];
++    }
++    m_SoftChannels.clear();
++}
++
++////////////////////////////////////////////////////////////////////////////////////////
++// initialization
++
++bool CSoftAmbeInterface::Init(void)
++{
++    int version = xombe_version();
++    if ( version != XOMBE_VERSION )
++    {
++        std::cout << "SoftAMBE library version mismatch" << std::endl;
++        return false;
++    }
++    std::cout << "Opening SoftAMBE " << (version / 10000) << "." << (version / 100 % 100) << "." << (version % 100)
++              << " software vocoder : " << m_iNbStreams << " streams" << std::endl;
++    return CVocodecInterface::Init();
++}
++
++// One channel in each direction for every stream. M17 and P25 streams use the
++// encoders of both. Called before Init starts the thread.
++void CSoftAmbeInterface::CreateChannels(std::vector<CVocodecChannel *> *channels)
++{
++    for ( int i = 0; i < GetNbChannels(); i++ )
++    {
++        CVocodecChannel *Channel = new CVocodecChannel(this, i, this, i ^ 1);
++        channels->push_back(Channel);
++        AddChannel(Channel);
++
++        CSoftChannel *Soft = new CSoftChannel;
++        Soft->channel = Channel;
++        StartStream(Soft);
++        m_SoftChannels.push_back(Soft);
++    }
++}
++
++////////////////////////////////////////////////////////////////////////////////////////
++// task
++
++void CSoftAmbeInterface::Task(void)
++{
++    bool worked = false;
++    for ( size_t i = 0; i < m_SoftChannels.size(); i++ )
++    {
++        CSoftChannel *Soft = m_SoftChannels[i];
++        if ( !Soft->channel->IsOpen() )
++        {
++            continue;
++        }
++
++        // every stream starts with fresh vocoders and the current settings
++        if ( Soft->openCount != Soft->channel->GetOpenCount() )
++        {
++            StartStream(Soft);
++        }
++
++        worked |= ProcessAmbe(Soft);
++        worked |= ProcessVoice(Soft);
++
++        if ( (Soft->pending > 0) && (Soft->lastAudio.DurationSinceNow() >= SOFT_ENCODER_FLUSH_TIME) )
++        {
++            FlushEncoder(Soft);
++        }
++    }
++
++    // frames come every 20 ms
++    if ( !worked )
++    {
++        CTimePoint::TaskSleepFor(2);
++    }
++}
++
++////////////////////////////////////////////////////////////////////////////////////////
++// streams
++
++void CSoftAmbeInterface::StartStream(CSoftChannel *Soft)
++{
++    enum xombe_codec from = (Soft->channel->GetCodecIn() == CODEC_AMBEPLUS) ? XOMBE_DSTAR : XOMBE_DMR;
++
++    xombe_enc_cfg config;
++    xombe_enc_cfg_default(&config);
++    config.outputs = (from == XOMBE_DSTAR) ? XOMBE_ENC_DMR : XOMBE_ENC_DSTAR;
++
++    Soft->openCount = Soft->channel->GetOpenCount();
++    Soft->direct = g_Config.GetTuning().bDirect;
++    Soft->dec = xombe_dec_init(&Soft->decMem, from);
++    Soft->xc = xombe_xc_init(&Soft->xcMem, from);
++    Soft->enc = xombe_enc_init(&Soft->encMem, &config);
++    Soft->pending = 0;
++    Soft->alreadySent = 0;
++}
++
++////////////////////////////////////////////////////////////////////////////////////////
++// AMBE input
++
++bool CSoftAmbeInterface::ProcessAmbe(CSoftChannel *Soft)
++{
++    CVocodecChannel *Channel = Soft->channel;
++
++    CAmbePacket *Packet = NULL;
++    CPacketQueue *Queue = Channel->GetPacketQueueIn();
++    if ( !Queue->empty() )
++    {
++        Packet = (CAmbePacket *)Queue->front();
++        Queue->pop();
++    }
++    Channel->ReleasePacketQueueIn();
++    if ( Packet == NULL )
++    {
++        return false;
++    }
++    Channel->PushPid(Packet->GetPid());
++
++    // decoded in both cases: it feeds the M17 and P25 encoders and the AGC
++    int16_t pcm[160];
++    uint8 voice[320];
++    xombe_dec_frame(Soft->dec, Packet->GetAmbe(), 0, pcm);
++    for ( int i = 0; i < 160; i++ )
++    {
++        voice[i*2] = HIBYTE(pcm[i]);
++        voice[i*2 + 1] = LOBYTE(pcm[i]);
++    }
++    CVoicePacket Voice(voice, sizeof(voice));
++    Channel->ProcessSignal(Voice);
++
++    if ( Soft->direct )
++    {
++        // from one codec to the other without going through PCM. The gains and
++        // the AGC are applied to the parameters of the frame
++        uint8 ambe[AMBE_FRAME_SIZE];
++        xombe_xc_set_gain(Soft->xc, Channel->GetSignalGain());
++        xombe_xc_frame(Soft->xc, Packet->GetAmbe(), 0, ambe);
++        Send(Soft, ambe);
++    }
++    else
++    {
++        Encode(Soft, Voice.GetVoice());
++    }
++
++    delete Packet;
++    return true;
++}
++
++////////////////////////////////////////////////////////////////////////////////////////
++// PCM input, from the M17 and P25 decoders
++
++bool CSoftAmbeInterface::ProcessVoice(CSoftChannel *Soft)
++{
++    CVoicePacket *Packet = NULL;
++    CPacketQueue *Queue = Soft->channel->GetVoiceQueue();
++    if ( !Queue->empty() )
++    {
++        Packet = (CVoicePacket *)Queue->front();
++        Queue->pop();
++    }
++    Soft->channel->ReleaseVoiceQueue();
++    if ( Packet == NULL )
++    {
++        return false;
++    }
++
++    if ( Packet->GetVoiceSize() == 320 )
++    {
++        Encode(Soft, Packet->GetVoice());
++    }
++    delete Packet;
++    return true;
++}
++
++////////////////////////////////////////////////////////////////////////////////////////
++// encoder
++
++// big-endian PCM to AMBE, the frames come out a few calls later in the same order
++void CSoftAmbeInterface::Encode(CSoftChannel *Soft, const uint8 *voice)
++{
++    int16_t pcm[160];
++    for ( int i = 0; i < 160; i++ )
++    {
++        pcm[i] = (int16_t)MAKEWORD(voice[i*2 + 1], voice[i*2]);
++    }
++
++    uint8 dmr[AMBE_FRAME_SIZE];
++    uint8 dstar[AMBE_FRAME_SIZE];
++    Soft->lastAudio.Now();
++    Soft->pending++;
++    if ( xombe_enc_frame(Soft->enc, pcm, NULL, dmr, dstar) == 1 )
++    {
++        if ( Soft->alreadySent > 0 )
++        {
++            Soft->alreadySent--;
++        }
++        else
++        {
++            Soft->pending--;
++            Send(Soft, (Soft->channel->GetCodecOut() == CODEC_AMBEPLUS) ? dstar : dmr);
++        }
++    }
++}
++
++// Sends the frames still inside the encoder, then puts it back as it was: if the
++// audio goes on after a gap, it continues as if nothing had happened.
++void CSoftAmbeInterface::FlushEncoder(CSoftChannel *Soft)
++{
++    uint8 dmr[AMBE_FRAME_SIZE];
++    uint8 dstar[AMBE_FRAME_SIZE];
++    int skip = Soft->alreadySent;
++
++    ::memcpy(&Soft->encBackup, &Soft->encMem, sizeof(Soft->encMem));
++    int delay = xombe_enc_delay(Soft->enc);
++    for ( int i = 0; i < delay; i++ )
++    {
++        if ( xombe_enc_frame(Soft->enc, NULL, NULL, dmr, dstar) != 1 )
++        {
++            continue;
++        }
++        if ( skip > 0 )
++        {
++            skip--;
++            continue;
++        }
++        Send(Soft, (Soft->channel->GetCodecOut() == CODEC_AMBEPLUS) ? dstar : dmr);
++    }
++    ::memcpy(&Soft->encMem, &Soft->encBackup, sizeof(Soft->encMem));
++
++    Soft->alreadySent += Soft->pending;
++    Soft->pending = 0;
++}
++
++////////////////////////////////////////////////////////////////////////////////////////
++// output
++
++void CSoftAmbeInterface::Send(CSoftChannel *Soft, const uint8 *ambe)
++{
++    CVocodecChannel *Channel = Soft->channel;
++    CAmbePacket *Packet = new CAmbePacket(Channel->PopPid(), Channel->GetCodecOut(), ambe);
++
++    CPacketQueue *Queue = Channel->GetPacketQueueOut();
++    // not for a stream that has closed in the meantime
++    if ( Channel->IsOpen() && (Soft->openCount == Channel->GetOpenCount()) )
++    {
++        Queue->push(Packet);
++        Packet = NULL;
++    }
++    Channel->ReleasePacketQueueOut();
++    delete Packet;
++}
+diff --git a/ambed/csoftambeinterface.h b/ambed/csoftambeinterface.h
+new file mode 100644
+index 0000000..ceafe93
+--- /dev/null
++++ b/ambed/csoftambeinterface.h
+@@ -0,0 +1,106 @@
++//
++//  csoftambeinterface.h
++//  ambed
++//
++//  Software AMBE+ (D-Star) and AMBE2+ (DMR, YSF, NXDN) vocoder, using the
++//  SoftAMBE library. It stands in for a DVSI device.
++//
++// ----------------------------------------------------------------------------
++//    This file is part of ambed.
++//
++//    xlxd is free software: you can redistribute it and/or modify
++//    it under the terms of the GNU General Public License as published by
++//    the Free Software Foundation, either version 3 of the License, or
++//    (at your option) any later version.
++//
++//    xlxd is distributed in the hope that it will be useful,
++//    but WITHOUT ANY WARRANTY; without even the implied warranty of
++//    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++//    GNU General Public License for more details.
++//
++//    You should have received a copy of the GNU General Public License
++//    along with Foobar.  If not, see <http://www.gnu.org/licenses/>.
++// ----------------------------------------------------------------------------
++
++#ifndef csoftambeinterface_h
++#define csoftambeinterface_h
++
++#include <xombe.h>
++#include "ctimepoint.h"
++#include "cvocodecinterface.h"
++#include "cvocodecchannel.h"
++
++////////////////////////////////////////////////////////////////////////////////////////
++// define
++
++// The encoder looks a few frames ahead. When no audio arrives for this long, in
++// seconds, the frames still inside it are sent without waiting for more. Longer
++// than the 40 ms between two M17 packets.
++#define SOFT_ENCODER_FLUSH_TIME     0.045
++
++////////////////////////////////////////////////////////////////////////////////////////
++// vocoder state of one channel
++
++struct CSoftChannel
++{
++    CVocodecChannel     *channel;
++    uint32              openCount;          // stream the state below belongs to
++    bool                direct;             // convert the parameters, without PCM
++
++    xombe_dec_mem       decMem;
++    xombe_xc_mem        xcMem;
++    xombe_enc_mem       encMem;
++    xombe_enc_mem       encBackup;
++    xombe_dec           *dec;
++    xombe_xc            *xc;
++    xombe_enc           *enc;
++
++    int                 pending;            // frames inside the encoder still to be sent
++    int                 alreadySent;        // frames inside it that a flush has sent
++    CTimePoint          lastAudio;
++};
++
++////////////////////////////////////////////////////////////////////////////////////////
++// class
++
++class CSoftAmbeInterface : public CVocodecInterface
++{
++public:
++    // constructors
++    CSoftAmbeInterface(int iNbStreams);
++
++    // destructor
++    virtual ~CSoftAmbeInterface();
++
++    // initialization
++    bool Init(void);
++    void CreateChannels(std::vector<CVocodecChannel *> *);
++
++    // get
++    const char *GetName(void) const                 { return "SoftAMBE"; }
++    const char *GetSerial(void) const               { return "software"; }
++
++    // manage channels, even ones are D-Star and odd ones DMR
++    int   GetNbChannels(void) const                 { return m_iNbStreams * 2; }
++    uint8 GetChannelCodec(int iCh) const            { return (iCh & 1) ? CODEC_AMBE2PLUS : CODEC_AMBEPLUS; }
++
++    // task
++    void Task(void);
++
++protected:
++    // helpers
++    void StartStream(CSoftChannel *);
++    bool ProcessAmbe(CSoftChannel *);
++    bool ProcessVoice(CSoftChannel *);
++    void Encode(CSoftChannel *, const uint8 *);
++    void FlushEncoder(CSoftChannel *);
++    void Send(CSoftChannel *, const uint8 *);
++
++protected:
++    // data
++    int                         m_iNbStreams;
++    std::vector<CSoftChannel *> m_SoftChannels;
++};
++
++////////////////////////////////////////////////////////////////////////////////////////
++#endif /* csoftambeinterface_h */
+diff --git a/ambed/cvocodecchannel.cpp b/ambed/cvocodecchannel.cpp
+index 8f078f6..dae2920 100644
+--- a/ambed/cvocodecchannel.cpp
++++ b/ambed/cvocodecchannel.cpp
+@@ -34,6 +34,7 @@
+ CVocodecChannel::CVocodecChannel(CVocodecInterface *InterfaceIn, int iChIn, CVocodecInterface *InterfaceOut, int iChOut)
+ {
+     m_bOpen = false;
++    m_uiOpenCount = 0;
+     m_InterfaceIn = InterfaceIn;
+     m_iChannelIn = iChIn;
+     m_InterfaceOut = InterfaceOut;
+@@ -105,7 +106,6 @@ bool CVocodecChannel::Open(void)
+     bool ok = false;
+     if ( !m_bOpen )
+     {
+-        m_bOpen = true;
+         ok = true;
+         PurgeAllQueues();
+         {
+@@ -114,6 +114,8 @@ bool CVocodecChannel::Open(void)
+             delete m_signalProcessor;
+             m_signalProcessor = new CSignalProcessor(GetCodecIn());
+         }
++        m_uiOpenCount++;
++        m_bOpen = true;
+         std::cout << "Vocodec channel " <<
+             m_InterfaceIn->GetName() << ":" << m_InterfaceIn->GetSerial() << ":" << (int)m_iChannelIn << " -> " <<
+             m_InterfaceOut->GetName() << ":" << m_InterfaceOut->GetSerial() << ":" << (int)m_iChannelOut << " open" << std::endl;
+@@ -221,6 +223,12 @@ std::vector<int16_t> CVocodecChannel::OutputPcm(uint8 uiCodecOut, const uint8 *v
+     return audio;
+ }
+ 
++float CVocodecChannel::GetSignalGain(void)
++{
++    std::lock_guard<std::mutex> lock(m_SignalMutex);
++    return (m_signalProcessor != NULL) ? m_signalProcessor->GetGain(GetCodecOut()) : 0.0f;
++}
++
+ void CVocodecChannel::ReportSignal(uint16 uiStreamId, const std::string& callsign)
+ {
+     std::lock_guard<std::mutex> lock(m_SignalMutex);
+diff --git a/ambed/cvocodecchannel.h b/ambed/cvocodecchannel.h
+index aa244ab..10afed4 100644
+--- a/ambed/cvocodecchannel.h
++++ b/ambed/cvocodecchannel.h
+@@ -74,6 +74,7 @@ public:
+     // open & close
+     bool Open(void);
+     bool IsOpen(void) const                 { return m_bOpen; }
++    uint32 GetOpenCount(void) const         { return m_uiOpenCount; }   // changes with each stream
+     void Close(void);
+     
+     // get
+@@ -84,6 +85,7 @@ public:
+     
+     //Processing
+     void ProcessSignal(CVoicePacket& voicePacket);
++    float GetSignalGain(void);              // decode, AGC and encode gains together, in dB
+     void ReportSignal(uint16 uiStreamId, const std::string& callsign);
+     
+     // interfaces
+@@ -175,6 +177,7 @@ protected:
+ protected:
+     // status
+     std::atomic<bool>   m_bOpen;
++    std::atomic<uint32> m_uiOpenCount;
+ 
+     // connected interfaces
+     CVocodecInterface   *m_InterfaceIn;
+diff --git a/ambed/cvocodecs.cpp b/ambed/cvocodecs.cpp
+index a46fe70..10fe239 100644
+--- a/ambed/cvocodecs.cpp
++++ b/ambed/cvocodecs.cpp
+@@ -25,6 +25,9 @@
+ #include "main.h"
+ #include <string.h>
+ #include "cvocodecs.h"
++#ifdef SOFT_VOCODER
++#include "csoftambeinterface.h"
++#endif
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////
+ // global object
+@@ -238,7 +241,19 @@ bool CVocodecs::Init(void)
+         Combined3003And3000DeviceChannels.clear();
+     }
+ 
+-    
++#ifdef SOFT_VOCODER
++    // software channels last, so any DVSI device is used first
++    int iSoftStreams = g_Config.GetTuning().iSoftStreams;
++    if ( iSoftStreams > 0 )
++    {
++        CSoftAmbeInterface *Soft = new CSoftAmbeInterface(iSoftStreams);
++        Soft->CreateChannels(&m_Channels);
++        m_Interfaces.push_back(Soft);
++        ok &= Soft->Init();
++        iNbCh += Soft->GetNbChannels();
++    }
++#endif
++
+     // done
+     if ( ok )
+     {
+diff --git a/ambed/ftd2xx_stub.cpp b/ambed/ftd2xx_stub.cpp
+new file mode 100644
+index 0000000..2051107
+--- /dev/null
++++ b/ambed/ftd2xx_stub.cpp
+@@ -0,0 +1,38 @@
++//
++//  ftd2xx_stub.cpp
++//  ambed
++//
++//  Replaces the FTDI D2XX library when ambed is built with NO_FTDI=1, for the
++//  software vocoder only. No device is ever found, so nothing else is called.
++//
++#ifdef NO_FTDI
++
++#include "ftd2xx.h"
++
++FT_STATUS WINAPI FT_CreateDeviceInfoList(LPDWORD lpdwNumDevs)
++{
++    *lpdwNumDevs = 0;
++    return FT_OK;
++}
++
++FT_STATUS WINAPI FT_Close(FT_HANDLE) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_ClrDtr(FT_HANDLE) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_GetDeviceInfoList(FT_DEVICE_LIST_INFO_NODE *, LPDWORD) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_GetQueueStatus(FT_HANDLE, DWORD *) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_OpenEx(PVOID, DWORD, FT_HANDLE *) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_Purge(FT_HANDLE, ULONG) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_Read(FT_HANDLE, LPVOID, DWORD, LPDWORD) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_SetBaudRate(FT_HANDLE, ULONG) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_SetBreakOff(FT_HANDLE) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_SetBreakOn(FT_HANDLE) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_SetDataCharacteristics(FT_HANDLE, UCHAR, UCHAR, UCHAR) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_SetDtr(FT_HANDLE) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_SetFlowControl(FT_HANDLE, USHORT, UCHAR, UCHAR) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_SetLatencyTimer(FT_HANDLE, UCHAR) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_SetTimeouts(FT_HANDLE, ULONG, ULONG) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_SetUSBParameters(FT_HANDLE, ULONG, ULONG) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_SetVIDPID(DWORD, DWORD) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_SetRts(FT_HANDLE) { return FT_DEVICE_NOT_FOUND; }
++FT_STATUS WINAPI FT_Write(FT_HANDLE, LPVOID, DWORD, LPDWORD) { return FT_DEVICE_NOT_FOUND; }
++
++#endif
+diff --git a/ambed/main.h b/ambed/main.h
+index bf7bd13..316d733 100644
+--- a/ambed/main.h
++++ b/ambed/main.h
+@@ -108,6 +108,10 @@
+ // Bandpass filter on PCM, also overridden by ambed.ini
+ #define USE_BANDPASSFILTER              1                                   // 1=on, 0=off
+ 
++// Software vocoder (SoftAMBE), also overridden by ambed.ini
++#define SOFT_STREAMS                    0                                   // simultaneous streams, 0 = off
++#define DIRECT_TRANSCODING              1                                   // 1 = D-Star to and from DMR without going through PCM
++
+ // Tuning -------------------------------------------------------
+ #define TUNING_LOG                      1                                   // 1 = log levels when a stream closes, 0 = off, also overridden by ambed.ini
+ #define CONFIG_RELOAD_PERIOD            180                                 // in seconds, how often ambed.ini is checked
+diff --git a/ambed/makefile b/ambed/makefile
+index ca237be..72ad72e 100644
+--- a/ambed/makefile
++++ b/ambed/makefile
+@@ -1,33 +1,48 @@
+-CC=g++
+-CFLAGS=-c -std=c++11 -pthread
+-LDFLAGS=-std=c++11 -pthread
+-SOURCES=$(wildcard *.cpp)
+-OBJECTS=$(SOURCES:.cpp=.o)
+-CODEC2_SOURCES=$(wildcard codec2/*.cpp)
+-CODEC2_OBJECTS=$(CODEC2_SOURCES:.cpp=.o)
+-IMBE_SOURCES=$(wildcard imbe/*.cc)
+-IMBE_OBJECTS=$(IMBE_SOURCES:.cc=.o)
+-EXECUTABLE=ambed
+-
+-all: $(SOURCES) $(EXECUTABLE)
+-
+-$(EXECUTABLE): $(OBJECTS) $(CODEC2_OBJECTS) $(IMBE_OBJECTS)
+-	$(CC) $(LDFLAGS) $(OBJECTS) $(CODEC2_OBJECTS) $(IMBE_OBJECTS) -lftd2xx -Wl,-rpath,/usr/local/lib -o $@
+-
+-.cpp.o:
+-	$(CC) $(CFLAGS) $< -o $@
+-
+-codec2/%.o: codec2/%.cpp
+-	$(CC) $(CFLAGS) $< -o $@
+-
+-imbe/%.o: imbe/%.cc
+-	$(CC) $(CFLAGS) $< -o $@
+-
+-clean:
+-	$(RM) $(EXECUTABLE) *.o codec2/*.o imbe/*.o
+-
+-install:
+-	mkdir -p /ambed
+-	cp $(EXECUTABLE) /ambed/
+-	cp ./run /ambed/
+-	test -f /ambed/ambed.ini || cp ./ambed.ini /ambed/
++CC=g++
++CFLAGS=-c -std=c++11 -pthread
++LDFLAGS=-std=c++11 -pthread
++SOURCES=$(wildcard *.cpp)
++OBJECTS=$(SOURCES:.cpp=.o)
++CODEC2_SOURCES=$(wildcard codec2/*.cpp)
++CODEC2_OBJECTS=$(CODEC2_SOURCES:.cpp=.o)
++IMBE_SOURCES=$(wildcard imbe/*.cc)
++IMBE_OBJECTS=$(IMBE_SOURCES:.cc=.o)
++EXECUTABLE=ambed
++
++# NO_FTDI=1 builds without the FTDI library, for the software vocoder only
++ifeq ($(NO_FTDI),1)
++CFLAGS+=-DNO_FTDI
++else
++LIBS=-lftd2xx -Wl,-rpath,/usr/local/lib
++endif
++
++# SOFTAMBE_DIR=<SoftAMBE folder, built with cmake in build/> adds the software vocoder
++ifneq ($(SOFTAMBE_DIR),)
++CFLAGS+=-DSOFT_VOCODER -I$(SOFTAMBE_DIR)/include -I$(SOFTAMBE_DIR)/build/include
++LIBS+=$(SOFTAMBE_DIR)/build/libxombe.a -lm
++else
++SOURCES:=$(filter-out csoftambeinterface.cpp,$(SOURCES))
++endif
++
++all: $(SOURCES) $(EXECUTABLE)
++
++$(EXECUTABLE): $(OBJECTS) $(CODEC2_OBJECTS) $(IMBE_OBJECTS)
++	$(CC) $(LDFLAGS) $(OBJECTS) $(CODEC2_OBJECTS) $(IMBE_OBJECTS) $(LIBS) -o $@
++
++.cpp.o:
++	$(CC) $(CFLAGS) $< -o $@
++
++codec2/%.o: codec2/%.cpp
++	$(CC) $(CFLAGS) $< -o $@
++
++imbe/%.o: imbe/%.cc
++	$(CC) $(CFLAGS) $< -o $@
++
++clean:
++	$(RM) $(EXECUTABLE) *.o codec2/*.o imbe/*.o
++
++install:
++	mkdir -p /ambed
++	cp $(EXECUTABLE) /ambed/
++	cp ./run /ambed/
++	test -f /ambed/ambed.ini || cp ./ambed.ini /ambed/
+diff --git a/src/ccodecstream.cpp b/src/ccodecstream.cpp
+index 0116563..f4cc1fa 100644
+--- a/src/ccodecstream.cpp
++++ b/src/ccodecstream.cpp
+@@ -91,6 +91,7 @@ CCodecStream::CCodecStream(CPacketStream *PacketStream, uint16 uiId, uint8 uiCod
+     m_pThread = NULL;
+     m_uiStreamId = uiId;
+     m_uiPid = 0;
++    m_SendTimes.fill(std::chrono::steady_clock::now());
+     m_uiCodecIn = uiCodecIn;
+     m_uiCodecOut1 = uiCodecOut1;
+     m_uiCodecOut2 = uiCodecOut2;
+@@ -583,7 +584,7 @@ void CCodecStream::Thread(CCodecStream *This)
+ // m_uiReturnedPackets, m_uiResponseLookupMisses, m_uiUnfilledReleases) is
+ // protected by CCodecStream::Lock(). The single-threaded counters touched
+ // only here in Task() (m_uiTotalPackets, m_uiTimeoutPackets, m_uiPid,
+-// m_StatsTimer, m_TimeoutTimer, m_SlowData, m_uiSlowDataCycle) are not
++// m_SendTimes, m_TimeoutTimer, m_SlowData, m_uiSlowDataCycle) are not
+ // locked because Task() runs on a single thread.
+ 
+ void CCodecStream::Task(void)
+@@ -615,7 +616,12 @@ void CCodecStream::Task(void)
+             m_TimeoutTimer.Now();
+ 
+             // update ping statistics
+-            double ping = m_StatsTimer.DurationSinceNow();
++            // Measured from the packet this response answers, not from the
++            // last one sent: a transcoder that needs several frames to answer
++            // would look instantaneous and the jitter buffer would be cut
++            // below its real delay.
++            double ping = std::chrono::duration<double>(std::chrono::steady_clock::now() -
++                              m_SendTimes[Buffer.data()[TRANSCODER_PACKET_PID_OFFSET]]).count();
+             if ( m_fPingMin == -1 )
+             {
+                 m_fPingMin = ping;
+@@ -638,7 +644,7 @@ void CCodecStream::Task(void)
+             // to microseconds for storage. uint32 fits ~71 minutes —
+             // way more than any sane RTT.
+             //
+-            // Guard against negative ping: m_StatsTimer uses steady_clock
++            // Guard against negative ping: m_SendTimes uses steady_clock
+             // so ping should never go backwards, but if a future change
+             // ever switches to system_clock and the wall clock steps
+             // backwards mid-stream, the negative cast to uint32 becomes
+@@ -946,7 +952,7 @@ void CCodecStream::Task(void)
+     for ( CPacket *Packet : toSend )
+     {
+         CDvFramePacket *fp = (CDvFramePacket *)Packet;
+-        m_StatsTimer.Now();
++        m_SendTimes[m_uiPid] = std::chrono::steady_clock::now();
+         m_uiTotalPackets++;
+ 
+         // ---- D-Star slow-data synthesis (cross-mode → AMBE+ egress) ----
+diff --git a/src/ccodecstream.h b/src/ccodecstream.h
+index 793381b..1a6070d 100644
+--- a/src/ccodecstream.h
++++ b/src/ccodecstream.h
+@@ -306,7 +306,7 @@ protected:
+     std::atomic<bool> m_bStopThread;
+     std::thread     *m_pThread;
+     CTimePoint      m_TimeoutTimer;
+-    CTimePoint      m_StatsTimer;
++    std::array<std::chrono::steady_clock::time_point, 256> m_SendTimes;   // by pid
+     
+     // statistics
+     double          m_fPingMin;

@@ -121,12 +121,14 @@ NETACT=$(ip -o addr show up | awk '{print $2}' | grep -v lo | head -n1 || true)
 INFREF="https://xlxbbs.epf.lu/"
 XLXREP="https://github.com/PP5PK/XLX_Reflector.git"
 XLXECO="https://github.com/PP5PK/XLXEcho.git"
+XLXAMB="https://github.com/PP5PK/SoftAMBE.git"
 XLXDSH="https://github.com/PP5PK/XLX_Dark_Dashboard.git"
 # Tested commit of each repository. Syncing a fork with its upstream does not
 # change what gets installed until the commit is updated here. To try another
 # commit, tag or branch: sudo env XLXREP_REF=master bash installer.sh
 XLXREP_REF="${XLXREP_REF:-5428e412f15df6c4a3d6504069d94526f66ccd42}"  # xlxd 2.7.2
 XLXECO_REF="${XLXECO_REF:-daeb981af9e8ad93ca79cfd50bc1671a67f25102}"
+XLXAMB_REF="${XLXAMB_REF:-2f0a8e744645b51c1749a39c8a4ee581fef1f20a}"  # 0.1.0
 XLXDSH_REF="${XLXDSH_REF:-a74927f3e96914d902cf96ee7e69a8c56932cf36}"  # 3.2.1
 DMRURL="http://xlxapi.rlx.lu/api/exportdmr.php"
 WEBDIR="/var/www/html/xlxd"
@@ -135,11 +137,9 @@ XLXDIR="/xlxd"
 XLXINI="$XLXDIR/xlxd.ini"
 ACCEPT="| [ENTER] to accept..."
 SSL_OK=0
-# The software transcoder is being ported to ambed 1.5.0 (xlxd 2.7.x). Until
-# then its questions are hidden and it is not installed. 1 = enabled.
-AMBED_READY=0
 INSTALL_AMBED="N"
-AMBED_PAIRS=0
+AMBED_STREAMS=0
+AMBEDDIR="/ambed"
 DEPAPP=(
 git
 wget
@@ -245,6 +245,12 @@ clone_ref() {
         && git -C "$dir" checkout -q --detach FETCH_HEAD \
         || error_exit "Failed to download $url ($ref)"
     echo "$(basename "$url" .git): $(git -C "$dir" rev-parse --short HEAD)"
+}
+
+#  Apply a file of patches/ to a downloaded repository
+apply_patch() {
+    git -C "$1" apply --whitespace=nowarn "$XLXINS/patches/$2" \
+        || error_exit "$2 does not apply to $1. Use the pinned commits in installer.sh, or answer N to question 17."
 }
 
 #  Set KEY=value inside [Section] of an .ini file. The same key can exist in
@@ -931,8 +937,8 @@ question_17() {
     echo ""
     echo "$SEPQUE"
     echo ""
-    print_wrapped "17. Install the software transcoder (ambed)? D-Star <-> DMR/YSF without a DVSI USB stick. (Y/N)"
-    msg_caution "Uses the open source AMBE/AMBE+2 vocoder from DroidStar. AMBE and AMBE+2 are DVSI technologies: Check the patent situation in your country before enabling it."
+    print_wrapped "17. Install the software transcoder (ambed)? D-Star, DMR, YSF, NXDN, M17 and P25 hear each other without a DVSI USB stick. (Y/N)"
+    msg_caution "Uses the open source SoftAMBE vocoder. AMBE and AMBE+2 are DVSI technologies: Check the patent situation in your country before enabling it."
     print_gray "Suggested: Y $ACCEPT"
     while true; do
         read_or_abort INSTALL_AMBED
@@ -944,7 +950,7 @@ question_17() {
         fi
     done
     if [ "$INSTALL_AMBED" == "N" ]; then
-        AMBED_PAIRS=0
+        AMBED_STREAMS=0
     fi
     print_yellow "Using: $INSTALL_AMBED"
 }
@@ -953,25 +959,25 @@ question_18() {
     echo ""
     echo "$SEPQUE"
     echo ""
-    # About 8% of one CPU core per active stream on a modern x86_64 core,
-    # more on a Raspberry Pi. Suggest one pair per CPU core, capped at 4.
+    # D-Star to and from DMR takes well under 1% of a modern x86_64 core per
+    # stream, M17 and P25 a few percent. More on a Raspberry Pi.
     local cores suggested
     cores=$(nproc 2>/dev/null || echo 1)
-    suggested=$(( cores < 4 ? cores : 4 ))
+    suggested=$(( cores * 2 < 8 ? cores * 2 : 8 ))
     (( suggested < 1 )) && suggested=1
-    print_wrapped "18. Number of simultaneous transcoded streams. (1-16)"
-    print_gray "Each stream handles one D-Star to DMR/YSF and one DMR/YSF to D-Star transmission at the same time. This machine has $cores CPU core(s)."
+    print_wrapped "18. Number of simultaneous transcoded streams. (1-32)"
+    print_gray "One stream per station talking at the same time, on any module. This machine has $cores CPU core(s)."
     print_gray "Suggested: $suggested $ACCEPT"
     while true; do
-        read_or_abort AMBED_PAIRS
-        AMBED_PAIRS=${AMBED_PAIRS:-$suggested}
-        if [[ "$AMBED_PAIRS" =~ ^[0-9]+$ && "$AMBED_PAIRS" -ge 1 && "$AMBED_PAIRS" -le 16 ]]; then
+        read_or_abort AMBED_STREAMS
+        AMBED_STREAMS=${AMBED_STREAMS:-$suggested}
+        if [[ "$AMBED_STREAMS" =~ ^[0-9]+$ && "$AMBED_STREAMS" -ge 1 && "$AMBED_STREAMS" -le 32 ]]; then
             break
         else
-            msg_caution "Must be a number between 1 and 16. Try again!"
+            msg_caution "Must be a number between 1 and 32. Try again!"
         fi
     done
-    print_yellow "Using: $AMBED_PAIRS"
+    print_yellow "Using: $AMBED_STREAMS"
     echo ""
 }
 
@@ -997,9 +1003,6 @@ collect_all_questions() {
         question_16
     fi
 
-    if [[ "$AMBED_READY" -eq 0 ]]; then
-        return 0
-    fi
     question_17
     # It only calls q18 if the software transcoder is enabled.
     if [[ "$INSTALL_AMBED" == "Y" ]]; then
@@ -1034,11 +1037,9 @@ review_settings() {
     if [[ "$AUTOLINK" -eq 1 ]]; then
         print_wrapped "16. YSF module:          $MODAUTO"
     fi
-    if [[ "$AMBED_READY" -eq 1 ]]; then
-        print_wrapped "17. Soft transcoder:     $INSTALL_AMBED"
-    fi
+    print_wrapped "17. Soft transcoder:     $INSTALL_AMBED"
     if [[ "$INSTALL_AMBED" == "Y" ]]; then
-        print_wrapped "18. Transcoded streams:  $AMBED_PAIRS"
+        print_wrapped "18. Transcoded streams:  $AMBED_STREAMS"
     fi
 
     echo ""
@@ -1129,10 +1130,6 @@ while true; do
                 fi
                 ;;
             17)
-                if [[ "$AMBED_READY" -eq 0 ]]; then
-                    msg_caution "Question 17 is not active."
-                    continue
-                fi
                 OLD_AMBED="$INSTALL_AMBED"
                 question_17
                 if [[ "$OLD_AMBED" == "N" && "$INSTALL_AMBED" == "Y" ]]; then
@@ -1190,6 +1187,10 @@ fi
 
 apt install -y "${DEPAPP[@]}" || error_exit "Failed to install dependencies. Check package manager configuration."
 
+if [ "$INSTALL_AMBED" == "Y" ]; then
+    apt install -y cmake || error_exit "Failed to install cmake. Check package manager configuration."
+fi
+
 PHPVER=$(php -v | head -n1 | awk '{print $2}' | cut -d. -f1,2)
 if [ -z "$PHPVER" ]; then
     error_exit "PHP installation failed or version could not be determined"
@@ -1208,6 +1209,12 @@ echo ""
 cd "$SRCDIR" || error_exit "Failed to change to $SRCDIR directory"
 echo "Cloning repository..."
 clone_ref "$XLXREP" "$XLXREP_REF" "$SRCDIR/xlxd"
+if [ "$INSTALL_AMBED" == "Y" ]; then
+    clone_ref "$XLXAMB" "$XLXAMB_REF" "$SRCDIR/SoftAMBE"
+    echo "Applying the software transcoder patches..."
+    apply_patch "$SRCDIR/SoftAMBE" softambe-gain.patch
+    apply_patch "$SRCDIR/xlxd" xlx_reflector-softambe.patch
+fi
 
 cd "$SRCDIR/xlxd/src" || error_exit "Failed to change to xlxd/src directory"
 make clean || error_exit "Failed to run 'make clean'. Check the Makefile and build environment."
@@ -1372,6 +1379,31 @@ if [ "$INSTALL_ECHO" == "Y" ]; then
     msg_success "Echo Test server successfully installed!"
     echo ""
 fi
+# Software transcoder installation conditional
+if [ "$INSTALL_AMBED" == "Y" ]; then
+    line_type1
+    echo ""
+    center_wrap_color $BLUE_BRIGHT "$ICON_INFO INSTALLING SOFTWARE TRANSCODER..."
+    center_wrap_color $BLUE "====================================="
+    echo ""
+    echo ""
+    JOBS=$(nproc 2>/dev/null || echo 1)
+    echo "Compiling SoftAMBE..."
+    cmake -S "$SRCDIR/SoftAMBE" -B "$SRCDIR/SoftAMBE/build" -DCMAKE_BUILD_TYPE=Release \
+        -DXOMBE_BUILD_TOOLS=OFF -DXOMBE_BUILD_TESTS=OFF || error_exit "Failed to configure SoftAMBE"
+    cmake --build "$SRCDIR/SoftAMBE/build" -- -j"$JOBS" || error_exit "Failed to compile SoftAMBE"
+    echo "Compiling ambed..."
+    cd "$SRCDIR/xlxd/ambed" || error_exit "Failed to change to xlxd/ambed directory"
+    make -j"$JOBS" NO_FTDI=1 SOFTAMBE_DIR="$SRCDIR/SoftAMBE" || error_exit "Failed to compile ambed"
+    install -d -m 755 "$AMBEDDIR" || error_exit "Failed to create $AMBEDDIR"
+    install -m 755 ambed "$AMBEDDIR/" || error_exit "Failed to install ambed"
+    install -m 644 ambed.ini "$AMBEDDIR/" || error_exit "Failed to install ambed.ini"
+    set_ini "$AMBEDDIR/ambed.ini" Vocoder SOFT_STREAMS "$AMBED_STREAMS"
+    install -m 644 "$XLXINS/systemd/ambed.service" /etc/systemd/system/ || error_exit "Failed to copy ambed.service"
+    echo ""
+    msg_success "Software transcoder successfully installed! ($AMBED_STREAMS stream(s))"
+    echo ""
+fi
 line_type1
 echo ""
 center_wrap_color $BLUE_BRIGHT "$ICON_INFO INSTALLING DASHBOARD..."
@@ -1522,7 +1554,7 @@ if [ "$INSTALL_AMBED" == "Y" ]; then
     systemctl enable --now ambed.service >> "$LOGFILE" 2>&1 &
     pid=$!
     for ((i=5; i>0; i--)); do
-        printf "\r${YELLOW}Initializing SoftAMBE Server %2d seconds${NC}" "$i"
+        printf "\r${YELLOW}Initializing transcoder %2d seconds${NC}" "$i"
         sleep 1
     done
     wait $pid || error_exit "Failed to enable/start ambed.service. Check with: systemctl status ambed.service"
@@ -1672,6 +1704,9 @@ echo ""
 center_wrap_color $GREEN "• If your XLX number is available it's expected to be listed on the public list shortly, typically within an hour. If you don't want the reflector to be published just set callinghome to [false] in the main configuration file: $XLXCONFIG."
 center_wrap_color $GREEN "• Many other settings can be changed in this file."
 center_wrap_color $GREEN "• The reflector itself is configured in $XLXINI. Each setting there says if it needs a restart."
+if [ "$INSTALL_AMBED" == "Y" ]; then
+    center_wrap_color $GREEN "• Transcoder audio levels are in $AMBEDDIR/ambed.ini."
+fi
 center_wrap_color $GREEN "• More Information about XLX Reflectors: $INFREF"
 if [[ "$SSL_OK" -eq 1 ]]; then
     SSLTYPE="https"

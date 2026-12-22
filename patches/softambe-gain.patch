@@ -1,0 +1,112 @@
+diff --git a/include/xombe.h b/include/xombe.h
+index 9ec39b1..2d157a7 100644
+--- a/include/xombe.h
++++ b/include/xombe.h
+@@ -352,6 +352,9 @@ static inline xombe_xc *xombe_xc_init_shared(void *mem, enum xombe_codec from, v
+ /* flags: 0 or XOMBE_FLAG_LOST. returns 1, out holds this input's frame */
+ XOMBE_API int xombe_xc_frame(xombe_xc *x, const uint8_t in[XOMBE_FRAME_BYTES], unsigned flags,
+                              uint8_t out[XOMBE_FRAME_BYTES]);
++/* level change applied to the output frames, dB, -40..40, 0 after init. may be set before any frame: the change is
++   made on the amplitudes before they are quantized, so the target decoder's prediction memory stays in step */
++XOMBE_API void xombe_xc_set_gain(xombe_xc *x, float db);
+ XOMBE_API void xombe_xc_decision_get(const xombe_xc *x, xombe_xc_decision *out);
+ #endif
+ 
+diff --git a/src/dstar/xc.c b/src/dstar/xc.c
+index 7dbb239..a9d222a 100644
+--- a/src/dstar/xc.c
++++ b/src/dstar/xc.c
+@@ -69,6 +69,15 @@ int xombe_xc_frame(xombe_xc *x, const uint8_t in[XOMBE_FRAME_BYTES], unsigned fl
+     return x->frame(x, in, flags, out);
+ }
+ 
++void xombe_xc_set_gain(xombe_xc *x, float db)
++{
++    float g = (db < -40.0f ? -40.0f : db > 40.0f ? 40.0f : db) / 6.0206f;
++    if (x->from == XOMBE_DSTAR)
++        x->u.r.gain = g;
++    else
++        x->u.f.gain = g;
++}
++
+ void xombe_xc_decision_get(const xombe_xc *x, xombe_xc_decision *out)
+ {
+     if (x->from == XOMBE_DSTAR) {
+diff --git a/src/dstar/xc_state.h b/src/dstar/xc_state.h
+index 7a96f3a..fd22e51 100644
+--- a/src/dstar/xc_state.h
++++ b/src/dstar/xc_state.h
+@@ -18,6 +18,7 @@ typedef struct {
+     xombe_ds_mirror mirror;   /* D-STAR decoder's prediction memory */
+     uint8_t last[XOMBE_DS_FRAME_BYTES];
+     int have_last_b, last_b[9]; /* fields of last, if it was a voice frame */
++    float gain;               /* log2, added to the amplitudes before they are quantized */
+     int out;                  /* enum xombe_xc_out of the last frame */
+     struct xombe_xc_trace *trace; /* trace.h */
+     xombe_cq_ws *ws;          /* quantizer workspace, own or shared, nothing in it lives between frames */
+@@ -34,6 +35,7 @@ typedef struct {
+     int prev_b1;              /* previous D-STAR voice frame's b1, -1 after any other frame but a repeat */
+     int have_last, last_db[9]; /* fields of the last good D-STAR voice frame */
+     int have_tone, tone_id, tone_ad;
++    float gain;               /* log2, added to the amplitudes before they are quantized */
+     int out;
+     struct xombe_xr_trace *trace;
+     xombe_cq_ws *ws;
+@@ -54,6 +56,13 @@ struct xombe_xc_own {
+     xombe_cq_ws ws;
+ };
+ 
++/* tone level ad moved by gain (log2), 0.711 dB per step */
++static inline int xombe__xc_tone_gain(int ad, float gain)
++{
++    float v = (float)ad + gain * (6.0206f / 0.711f);
++    return v <= 0.0f ? 0 : v >= 127.0f ? 127 : (int)(v + 0.5f);
++}
++
+ /* each half's init (ws zeroed here), frame, and output class */
+ void xombe__xc_fwd_init(xombe_xc_fwd *x, xombe_cq_ws *ws);
+ int xombe__xc_fwd_frame(xombe_xc_fwd *x, const uint8_t in[9], unsigned flags, uint8_t out[9]);
+diff --git a/src/dstar/xcode.c b/src/dstar/xcode.c
+index cfd76c6..cd3e52b 100644
+--- a/src/dstar/xcode.c
++++ b/src/dstar/xcode.c
+@@ -93,7 +93,7 @@ static void requant(xombe_xc_fwd *x, float f0, const float *a, int L, int b1, in
+         h = h < 1.0f ? 1.0f : h > (float)L ? (float)L : h;
+         i = (int)h;
+         fr = h - (float)i;
+-        tgt[l] = (1.0f - fr) * a[i] + fr * a[i < L ? i + 1 : L];
++        tgt[l] = (1.0f - fr) * a[i] + fr * a[i < L ? i + 1 : L] + x->gain;
+     }
+     xombe__cq_amp_weights(tgt, Ld, XOMBE_CQ_QWEIGHT, XOMBE_CQ_WEIGHT_FLOOR, w);
+     xombe__ds_mirror_predict(&x->mirror, Ld, pt);
+@@ -199,7 +199,7 @@ int xombe__xc_fwd_frame(xombe_xc_fwd *x, const uint8_t in[9], unsigned flags, ui
+             tr->AD = ad;
+         }
+         if (T >= 0) {
+-            xombe__ds_tone_frame(T, xombe__ds_tone_q(XOMBE_DS_AD_LEVEL(ad)), out);
++            xombe__ds_tone_frame(T, xombe__ds_tone_q(XOMBE_DS_AD_LEVEL(xombe__xc_tone_gain(ad, x->gain))), out);
+             x->out = XOMBE_XC_OUT_TONE;
+         } else if (id >= XOMBE_TONE_KNOX_FIRST && id < XOMBE_TONE_KNOX_FIRST + XOMBE_TONE_KNOX_COUNT &&
+                    knox(x, id, ad, b)) {
+diff --git a/src/dstar/xrev.c b/src/dstar/xrev.c
+index d9fa6b5..f8b9f68 100644
+--- a/src/dstar/xrev.c
++++ b/src/dstar/xrev.c
+@@ -69,7 +69,7 @@ static void requant(xombe_xc_rev *x, float f0, const float *a, int L, int b0, in
+         h = h < 1.0f ? 1.0f : h > (float)L ? (float)L : h;
+         i = (int)h;
+         fr = h - (float)i;
+-        tgt[l] = (1.0f - fr) * a[i] + fr * a[i < L ? i + 1 : L];
++        tgt[l] = (1.0f - fr) * a[i] + fr * a[i < L ? i + 1 : L] + x->gain;
+     }
+     xombe__cq_amp_weights(tgt, L2, XOMBE_CQ_QWEIGHT, XOMBE_CQ_WEIGHT_FLOOR, w);
+     xombe__cq_search_ambe2(x->ws, &x->pi, tgt, L2, w, XOMBE_CQ_N_PAIRS, XOMBE_CQ_N_GAIN, &res, NULL, NULL);
+@@ -113,7 +113,7 @@ static int voice(xombe_xc_rev *x, const int db[9], float f0, const float *a, int
+ 
+ static int tone(xombe_xc_rev *x, int id, int ad, uint8_t d49[49])
+ {
+-    xombe__tone_frame_bits(id, ad, d49);
++    xombe__tone_frame_bits(id, xombe__xc_tone_gain(ad, x->gain), d49);
+     xombe__pred_store_other(&x->pi, XOMBE_CLASS_TONE);
+     return XOMBE_XC_OUT_TONE;
+ }
