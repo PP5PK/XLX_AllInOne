@@ -1,0 +1,10 @@
+[Unit]
+Description=Update XLX user database
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/xlxd/users_db/update_db.sh
+StandardOutput=append:/var/log/update_XLX_db.log
+StandardError=append:/var/log/update_XLX_db.log

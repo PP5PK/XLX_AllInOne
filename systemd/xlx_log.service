@@ -1,0 +1,15 @@
+[Unit]
+Description=Capture logs from xlxd.service to xlx.log
+After=xlxd.service
+BindsTo=xlxd.service
+
+[Service]
+RuntimeDirectory=xlx_log
+ExecStart=/xlxd/xlx_log.sh
+Restart=always
+User=root
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target xlxd.service
